@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
-import { Upload, Trash2, Eye, BarChart3, Layers, FlaskConical } from 'lucide-react';
+import { Upload, Trash2, Eye, BarChart3, Layers, FlaskConical, X } from 'lucide-react';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 
@@ -67,6 +67,24 @@ interface CDRData {
   residues: CDRResidue[];
 }
 
+type DisplayStyle = 'cartoon' | 'stick' | 'sphere' | 'line' | 'surface' | 'cartoon+stick';
+
+interface SelectedResidue {
+  chain: string;
+  resi: number;
+  resn: string;
+  atom: string;
+}
+
+interface ContextMenuState {
+  visible: boolean;
+  x: number;
+  y: number;
+  chain?: string;
+  resi?: number;
+  resn?: string;
+}
+
 function App() {
   const [structures, setStructures] = useState<Structure[]>([]);
   const [selectedStructure, setSelectedStructure] = useState<string | null>(null);
@@ -82,8 +100,13 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [colorMode, setColorMode] = useState<ColorMode>('chain');
   const [visibleChains, setVisibleChains] = useState<Set<string>>(new Set());
+  const [chainDisplayStyles, setChainDisplayStyles] = useState<Record<string, DisplayStyle>>({});
+  const [selectedResidue, setSelectedResidue] = useState<SelectedResidue | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState>({ visible: false, x: 0, y: 0 });
+  const [showSurface, setShowSurface] = useState<Set<string>>(new Set());
   const viewerRef = useRef<HTMLDivElement>(null);
   const viewerInstanceRef = useRef<any>(null);
+  const surfaceIdsRef = useRef<Record<string, number>>({});
 
   const fetchStructures = useCallback(async () => {
     try {
@@ -246,6 +269,8 @@ function App() {
 
       if (viewerInstanceRef.current) {
         viewerInstanceRef.current.clear();
+        viewerInstanceRef.current.removeAllSurfaces();
+        surfaceIdsRef.current = {};
       } else {
         viewerInstanceRef.current = $3Dmol.createViewer(viewerRef.current, {
           backgroundColor: 'white',
@@ -254,6 +279,19 @@ function App() {
 
       const viewer = viewerInstanceRef.current;
       viewer.addModel(pdbContent, 'pdb');
+      
+      viewer.setClickable({}, true, (atom: any) => {
+        if (atom) {
+          setSelectedResidue({
+            chain: atom.chain,
+            resi: atom.resi,
+            resn: atom.resn,
+            atom: atom.atom
+          });
+          viewer.center({ chain: atom.chain, resi: atom.resi }, 500);
+        }
+      });
+      
       applyVisualization(viewer);
       viewer.zoomTo();
       viewer.render();
@@ -266,7 +304,26 @@ function App() {
       if (!viewerInstanceRef.current || !pdbContent) return;
       applyVisualization(viewerInstanceRef.current);
       viewerInstanceRef.current.render();
-    }, [colorMode, visibleChains, residueProperties, antibodyChains, antigenChains, cdrData]);
+    }, [colorMode, visibleChains, residueProperties, antibodyChains, antigenChains, cdrData, chainDisplayStyles, selectedResidue, showSurface]);
+
+    const getStyleForDisplayMode = (displayStyle: DisplayStyle, colorProps: any) => {
+      switch (displayStyle) {
+        case 'cartoon':
+          return { cartoon: colorProps };
+        case 'stick':
+          return { stick: { ...colorProps, radius: 0.2 } };
+        case 'sphere':
+          return { sphere: { ...colorProps, scale: 0.3 } };
+        case 'line':
+          return { line: colorProps };
+        case 'cartoon+stick':
+          return { cartoon: colorProps, stick: { ...colorProps, radius: 0.15 } };
+        case 'surface':
+          return { cartoon: colorProps };
+        default:
+          return { cartoon: colorProps };
+      }
+    };
 
     const applyVisualization = (viewer: any) => {
       viewer.setStyle({}, { cartoon: { hidden: true } });
@@ -281,60 +338,76 @@ function App() {
         'Framework': '#CCCCCC'
       };
 
+      viewer.removeAllSurfaces();
+      surfaceIdsRef.current = {};
+
       structure.chains.forEach(chain => {
         if (!visibleChains.has(chain.chain_id)) return;
 
         const isAntibody = antibodyChains.includes(chain.chain_id);
         const isAntigen = antigenChains.includes(chain.chain_id);
+        const displayStyle = chainDisplayStyles[chain.chain_id] || 'cartoon';
 
-        let style: any = { cartoon: {} };
+        let colorProps: any = {};
 
         switch (colorMode) {
           case 'chain':
             if (isAntibody) {
-              style.cartoon.color = 'blue';
+              colorProps.color = 'blue';
             } else if (isAntigen) {
-              style.cartoon.color = 'green';
+              colorProps.color = 'green';
             } else {
-              style.cartoon.color = 'gray';
+              colorProps.color = 'gray';
             }
             break;
           case 'bfactor':
-            style.cartoon.colorscheme = { prop: 'b', gradient: 'roygb', min: 0, max: 100 };
+            colorProps.colorscheme = { prop: 'b', gradient: 'roygb', min: 0, max: 100 };
             break;
           case 'hydrophobicity':
-            style.cartoon.colorscheme = 'hydrophobicity';
+            colorProps.colorscheme = 'hydrophobicity';
             break;
           case 'interface':
-            style.cartoon.color = 'lightgray';
+            colorProps.color = 'lightgray';
             break;
           case 'contacts':
-            style.cartoon.color = 'lightgray';
+            colorProps.color = 'lightgray';
             break;
           case 'cdr':
             if (isAntibody) {
-              style.cartoon.color = CDR_COLORS['Framework'];
+              colorProps.color = CDR_COLORS['Framework'];
             } else if (isAntigen) {
-              style.cartoon.color = 'green';
+              colorProps.color = 'green';
             } else {
-              style.cartoon.color = 'gray';
+              colorProps.color = 'gray';
             }
             break;
         }
 
+        const style = getStyleForDisplayMode(displayStyle, colorProps);
         viewer.setStyle({ chain: chain.chain_id }, style);
+
+        if (showSurface.has(chain.chain_id)) {
+          const surfaceColor = colorProps.color || 'white';
+          viewer.addSurface(
+            (window as any).$3Dmol.SurfaceType.VDW,
+            { opacity: 0.7, color: surfaceColor },
+            { chain: chain.chain_id }
+          );
+        }
       });
 
       if (colorMode === 'cdr' && Object.keys(cdrData).length > 0) {
         Object.entries(cdrData).forEach(([chainId, chainCdrData]) => {
           if (!visibleChains.has(chainId)) return;
+          const displayStyle = chainDisplayStyles[chainId] || 'cartoon';
         
           chainCdrData.residues.forEach(res => {
             if (res.region !== 'Framework') {
               const color = CDR_COLORS[res.region] || CDR_COLORS['Framework'];
+              const style = getStyleForDisplayMode(displayStyle, { color });
               viewer.setStyle(
                 { chain: chainId, resi: res.position },
-                { cartoon: { color } }
+                style
               );
             }
           });
@@ -371,6 +444,13 @@ function App() {
           }
         });
       }
+
+      if (selectedResidue) {
+        viewer.setStyle(
+          { chain: selectedResidue.chain, resi: selectedResidue.resi },
+          { stick: { color: 'magenta', radius: 0.3 }, sphere: { color: 'magenta', scale: 0.25 } }
+        );
+      }
     };
 
   const toggleChainVisibility = (chainId: string) => {
@@ -396,6 +476,87 @@ function App() {
         prev.includes(chainId) ? prev.filter(c => c !== chainId) : [...prev, chainId]
       );
       setAntibodyChains(prev => prev.filter(c => c !== chainId));
+    }
+  };
+
+  const setChainDisplayStyle = (chainId: string, style: DisplayStyle) => {
+    setChainDisplayStyles(prev => ({ ...prev, [chainId]: style }));
+  };
+
+  const toggleChainSurface = (chainId: string) => {
+    setShowSurface(prev => {
+      const next = new Set(prev);
+      if (next.has(chainId)) {
+        next.delete(chainId);
+      } else {
+        next.add(chainId);
+      }
+      return next;
+    });
+  };
+
+  const handleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    if (!viewerInstanceRef.current) return;
+    
+    const atom = viewerInstanceRef.current.selectedAtoms({ clickable: true })[0];
+    if (atom) {
+      setContextMenu({
+        visible: true,
+        x: e.clientX,
+        y: e.clientY,
+        chain: atom.chain,
+        resi: atom.resi,
+        resn: atom.resn
+      });
+    }
+  };
+
+  const closeContextMenu = () => {
+    setContextMenu({ visible: false, x: 0, y: 0 });
+  };
+
+  const handleCenterOnResidue = () => {
+    if (contextMenu.chain && contextMenu.resi && viewerInstanceRef.current) {
+      viewerInstanceRef.current.center({ chain: contextMenu.chain, resi: contextMenu.resi }, 500);
+      setSelectedResidue({
+        chain: contextMenu.chain,
+        resi: contextMenu.resi,
+        resn: contextMenu.resn || '',
+        atom: ''
+      });
+      viewerInstanceRef.current.render();
+    }
+    closeContextMenu();
+  };
+
+  const handleShowAsSticks = () => {
+    if (contextMenu.chain && contextMenu.resi && viewerInstanceRef.current) {
+      viewerInstanceRef.current.setStyle(
+        { chain: contextMenu.chain, resi: contextMenu.resi },
+        { stick: { color: 'magenta', radius: 0.3 } }
+      );
+      viewerInstanceRef.current.render();
+    }
+    closeContextMenu();
+  };
+
+  const handleShowAsSpheres = () => {
+    if (contextMenu.chain && contextMenu.resi && viewerInstanceRef.current) {
+      viewerInstanceRef.current.setStyle(
+        { chain: contextMenu.chain, resi: contextMenu.resi },
+        { sphere: { color: 'magenta', scale: 0.4 } }
+      );
+      viewerInstanceRef.current.render();
+    }
+    closeContextMenu();
+  };
+
+  const clearSelection = () => {
+    setSelectedResidue(null);
+    if (viewerInstanceRef.current) {
+      applyVisualization(viewerInstanceRef.current);
+      viewerInstanceRef.current.render();
     }
   };
 
@@ -503,46 +664,74 @@ function App() {
                   {structures
                     .find(s => s.structure_id === selectedStructure)
                     ?.chains.map(chain => (
-                      <div key={chain.chain_id} className="flex items-center justify-between p-2 bg-gray-50 rounded">
-                        <div className="flex items-center gap-2">
-                          <Checkbox
-                            checked={visibleChains.has(chain.chain_id)}
-                            onCheckedChange={() => toggleChainVisibility(chain.chain_id)}
-                          />
-                          <span className="font-mono font-bold">{chain.chain_id}</span>
-                          <span className="text-xs text-gray-500">({chain.residue_count} res)</span>
-                        </div>
-                        <div className="flex gap-1">
-                          <Button
-                            size="sm"
-                            variant={antibodyChains.includes(chain.chain_id) ? 'default' : 'outline'}
-                            onClick={() => toggleChainAssignment(chain.chain_id, 'antibody')}
-                            className="text-xs h-7"
-                          >
-                            Ab
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant={antigenChains.includes(chain.chain_id) ? 'default' : 'outline'}
-                            onClick={() => toggleChainAssignment(chain.chain_id, 'antigen')}
-                            className="text-xs h-7"
-                          >
-                            Ag
-                          </Button>
-                          {antibodyChains.includes(chain.chain_id) && (
-                            <Select
-                              value={chainTypes[chain.chain_id] || 'Heavy'}
-                              onValueChange={(v) => setChainTypes(prev => ({ ...prev, [chain.chain_id]: v }))}
+                      <div key={chain.chain_id} className="p-2 bg-gray-50 rounded space-y-2">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <Checkbox
+                              checked={visibleChains.has(chain.chain_id)}
+                              onCheckedChange={() => toggleChainVisibility(chain.chain_id)}
+                            />
+                            <span className="font-mono font-bold">{chain.chain_id}</span>
+                            <span className="text-xs text-gray-500">({chain.residue_count} res)</span>
+                          </div>
+                          <div className="flex gap-1">
+                            <Button
+                              size="sm"
+                              variant={antibodyChains.includes(chain.chain_id) ? 'default' : 'outline'}
+                              onClick={() => toggleChainAssignment(chain.chain_id, 'antibody')}
+                              className="text-xs h-7"
                             >
-                              <SelectTrigger className="w-16 h-7 text-xs">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="Heavy">H</SelectItem>
-                                <SelectItem value="Light">L</SelectItem>
-                              </SelectContent>
-                            </Select>
-                          )}
+                              Ab
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant={antigenChains.includes(chain.chain_id) ? 'default' : 'outline'}
+                              onClick={() => toggleChainAssignment(chain.chain_id, 'antigen')}
+                              className="text-xs h-7"
+                            >
+                              Ag
+                            </Button>
+                            {antibodyChains.includes(chain.chain_id) && (
+                              <Select
+                                value={chainTypes[chain.chain_id] || 'Heavy'}
+                                onValueChange={(v) => setChainTypes(prev => ({ ...prev, [chain.chain_id]: v }))}
+                              >
+                                <SelectTrigger className="w-16 h-7 text-xs">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="Heavy">H</SelectItem>
+                                  <SelectItem value="Light">L</SelectItem>
+                                </SelectContent>
+                              </Select>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 pl-6">
+                          <Label className="text-xs text-gray-600">Display:</Label>
+                          <Select
+                            value={chainDisplayStyles[chain.chain_id] || 'cartoon'}
+                            onValueChange={(v) => setChainDisplayStyle(chain.chain_id, v as DisplayStyle)}
+                          >
+                            <SelectTrigger className="w-28 h-6 text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="cartoon">Cartoon</SelectItem>
+                              <SelectItem value="stick">Stick</SelectItem>
+                              <SelectItem value="sphere">Sphere</SelectItem>
+                              <SelectItem value="line">Line</SelectItem>
+                              <SelectItem value="cartoon+stick">Cartoon+Stick</SelectItem>
+                            </SelectContent>
+                          </Select>
+                          <div className="flex items-center gap-1">
+                            <Checkbox
+                              id={`surface-${chain.chain_id}`}
+                              checked={showSurface.has(chain.chain_id)}
+                              onCheckedChange={() => toggleChainSurface(chain.chain_id)}
+                            />
+                            <Label htmlFor={`surface-${chain.chain_id}`} className="text-xs text-gray-600">Surface</Label>
+                          </div>
                         </div>
                       </div>
                     ))}
@@ -585,16 +774,33 @@ function App() {
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <div
-                  ref={viewerRef}
-                  className="w-full h-96 border rounded-lg bg-white"
-                  style={{ position: 'relative' }}
-                />
-                {!pdbContent && (
-                  <div className="absolute inset-0 flex items-center justify-center text-gray-400">
-                    Select a structure to view
-                  </div>
-                )}
+                <div className="relative">
+                  <div
+                    ref={viewerRef}
+                    className="w-full h-96 border rounded-lg bg-white"
+                    style={{ position: 'relative' }}
+                    onContextMenu={handleContextMenu}
+                    onClick={() => closeContextMenu()}
+                  />
+                  {!pdbContent && (
+                    <div className="absolute inset-0 flex items-center justify-center text-gray-400 pointer-events-none">
+                      Select a structure to view
+                    </div>
+                  )}
+                  {selectedResidue && (
+                    <div className="absolute top-2 left-2 bg-white/90 backdrop-blur-sm border rounded-lg p-2 shadow-sm">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium">
+                          {selectedResidue.resn} {selectedResidue.resi} (Chain {selectedResidue.chain})
+                        </span>
+                        <Button variant="ghost" size="sm" onClick={clearSelection} className="h-6 w-6 p-0">
+                          <X className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+                <p className="text-xs text-gray-500 mt-2">Click to center on residue. Right-click for more options.</p>
               </CardContent>
             </Card>
 
@@ -774,6 +980,36 @@ function App() {
             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto"></div>
             <p className="mt-4 text-gray-600">Processing...</p>
           </div>
+        </div>
+      )}
+
+      {contextMenu.visible && (
+        <div
+          className="fixed bg-white border rounded-lg shadow-lg py-1 z-50"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="px-3 py-1 text-xs text-gray-500 border-b">
+            {contextMenu.resn} {contextMenu.resi} (Chain {contextMenu.chain})
+          </div>
+          <button
+            className="w-full px-3 py-2 text-sm text-left hover:bg-gray-100"
+            onClick={handleCenterOnResidue}
+          >
+            Center on residue
+          </button>
+          <button
+            className="w-full px-3 py-2 text-sm text-left hover:bg-gray-100"
+            onClick={handleShowAsSticks}
+          >
+            Show as sticks
+          </button>
+          <button
+            className="w-full px-3 py-2 text-sm text-left hover:bg-gray-100"
+            onClick={handleShowAsSpheres}
+          >
+            Show as spheres
+          </button>
         </div>
       )}
     </div>
