@@ -52,7 +52,20 @@ interface ResidueProperty {
   contact_count: number;
 }
 
-type ColorMode = 'chain' | 'bfactor' | 'hydrophobicity' | 'interface' | 'contacts';
+type ColorMode = 'chain' | 'bfactor' | 'hydrophobicity' | 'interface' | 'contacts' | 'cdr';
+
+interface CDRResidue {
+  position: number;
+  residue: string;
+  residue_1letter: string;
+  region: string;
+}
+
+interface CDRData {
+  chain_type: string;
+  cdr_sequences: { CDR1: string; CDR2: string; CDR3: string };
+  residues: CDRResidue[];
+}
 
 function App() {
   const [structures, setStructures] = useState<Structure[]>([]);
@@ -63,6 +76,7 @@ function App() {
   const [analysisResults, setAnalysisResults] = useState<AnalysisResult[]>([]);
   const [comparisonResults, setComparisonResults] = useState<any>(null);
   const [residueProperties, setResidueProperties] = useState<ResidueProperty[]>([]);
+  const [cdrData, setCdrData] = useState<Record<string, CDRData>>({});
   const [pdbContent, setPdbContent] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -137,37 +151,44 @@ function App() {
     }
   };
 
-  const handleAnalyze = async () => {
-    if (!selectedStructure || antibodyChains.length === 0 || antigenChains.length === 0) {
-      setError('Please select a structure and specify antibody and antigen chains');
-      return;
-    }
+    const handleAnalyze = async () => {
+      if (!selectedStructure || antibodyChains.length === 0 || antigenChains.length === 0) {
+        setError('Please select a structure and specify antibody and antigen chains');
+        return;
+      }
 
-    setLoading(true);
-    setError(null);
+      setLoading(true);
+      setError(null);
 
-    try {
-      const response = await axios.post(`${API_URL}/analyze`, {
-        structure_id: selectedStructure,
-        antibody_chains: antibodyChains,
-        antigen_chains: antigenChains,
-        chain_types: chainTypes,
-      });
+      try {
+        const response = await axios.post(`${API_URL}/analyze`, {
+          structure_id: selectedStructure,
+          antibody_chains: antibodyChains,
+          antigen_chains: antigenChains,
+          chain_types: chainTypes,
+        });
 
-      setAnalysisResults([response.data]);
+        setAnalysisResults([response.data]);
 
-      const propsResponse = await axios.post(`${API_URL}/residue-properties/${selectedStructure}`, {
-        antibody_chains: antibodyChains,
-        antigen_chains: antigenChains,
-        chain_types: chainTypes,
-      });
-      setResidueProperties(propsResponse.data.residues);
-    } catch (err: any) {
-      setError(`Analysis failed: ${err.response?.data?.detail || err.message}`);
-    }
+        const propsResponse = await axios.post(`${API_URL}/residue-properties/${selectedStructure}`, {
+          antibody_chains: antibodyChains,
+          antigen_chains: antigenChains,
+          chain_types: chainTypes,
+        });
+        setResidueProperties(propsResponse.data.residues);
 
-    setLoading(false);
-  };
+        const cdrResponse = await axios.post(`${API_URL}/cdr-analysis/${selectedStructure}`, {
+          antibody_chains: antibodyChains,
+          antigen_chains: antigenChains,
+          chain_types: chainTypes,
+        });
+        setCdrData(cdrResponse.data.cdr_analysis);
+      } catch (err: any) {
+        setError(`Analysis failed: ${err.response?.data?.detail || err.message}`);
+      }
+
+      setLoading(false);
+    };
 
   const handleCompare = async () => {
     const selectedIds = structures.filter(s => 
@@ -241,84 +262,116 @@ function App() {
     init3Dmol();
   }, [pdbContent]);
 
-  useEffect(() => {
-    if (!viewerInstanceRef.current || !pdbContent) return;
-    applyVisualization(viewerInstanceRef.current);
-    viewerInstanceRef.current.render();
-  }, [colorMode, visibleChains, residueProperties, antibodyChains, antigenChains]);
+    useEffect(() => {
+      if (!viewerInstanceRef.current || !pdbContent) return;
+      applyVisualization(viewerInstanceRef.current);
+      viewerInstanceRef.current.render();
+    }, [colorMode, visibleChains, residueProperties, antibodyChains, antigenChains, cdrData]);
 
-  const applyVisualization = (viewer: any) => {
-    viewer.setStyle({}, { cartoon: { hidden: true } });
+    const applyVisualization = (viewer: any) => {
+      viewer.setStyle({}, { cartoon: { hidden: true } });
 
-    const structure = structures.find(s => s.structure_id === selectedStructure);
-    if (!structure) return;
+      const structure = structures.find(s => s.structure_id === selectedStructure);
+      if (!structure) return;
 
-    structure.chains.forEach(chain => {
-      if (!visibleChains.has(chain.chain_id)) return;
+      const CDR_COLORS: Record<string, string> = {
+        'CDR1': '#FF6B6B',
+        'CDR2': '#4ECDC4',
+        'CDR3': '#FFE66D',
+        'Framework': '#CCCCCC'
+      };
 
-      const isAntibody = antibodyChains.includes(chain.chain_id);
-      const isAntigen = antigenChains.includes(chain.chain_id);
+      structure.chains.forEach(chain => {
+        if (!visibleChains.has(chain.chain_id)) return;
 
-      let style: any = { cartoon: {} };
+        const isAntibody = antibodyChains.includes(chain.chain_id);
+        const isAntigen = antigenChains.includes(chain.chain_id);
 
-      switch (colorMode) {
-        case 'chain':
-          if (isAntibody) {
-            style.cartoon.color = 'blue';
-          } else if (isAntigen) {
-            style.cartoon.color = 'green';
-          } else {
-            style.cartoon.color = 'gray';
-          }
-          break;
-        case 'bfactor':
-          style.cartoon.colorscheme = { prop: 'b', gradient: 'roygb', min: 0, max: 100 };
-          break;
-        case 'hydrophobicity':
-          style.cartoon.colorscheme = 'hydrophobicity';
-          break;
-        case 'interface':
-          style.cartoon.color = 'lightgray';
-          break;
-        case 'contacts':
-          style.cartoon.color = 'lightgray';
-          break;
+        let style: any = { cartoon: {} };
+
+        switch (colorMode) {
+          case 'chain':
+            if (isAntibody) {
+              style.cartoon.color = 'blue';
+            } else if (isAntigen) {
+              style.cartoon.color = 'green';
+            } else {
+              style.cartoon.color = 'gray';
+            }
+            break;
+          case 'bfactor':
+            style.cartoon.colorscheme = { prop: 'b', gradient: 'roygb', min: 0, max: 100 };
+            break;
+          case 'hydrophobicity':
+            style.cartoon.colorscheme = 'hydrophobicity';
+            break;
+          case 'interface':
+            style.cartoon.color = 'lightgray';
+            break;
+          case 'contacts':
+            style.cartoon.color = 'lightgray';
+            break;
+          case 'cdr':
+            if (isAntibody) {
+              style.cartoon.color = CDR_COLORS['Framework'];
+            } else if (isAntigen) {
+              style.cartoon.color = 'green';
+            } else {
+              style.cartoon.color = 'gray';
+            }
+            break;
+        }
+
+        viewer.setStyle({ chain: chain.chain_id }, style);
+      });
+
+      if (colorMode === 'cdr' && Object.keys(cdrData).length > 0) {
+        Object.entries(cdrData).forEach(([chainId, chainCdrData]) => {
+          if (!visibleChains.has(chainId)) return;
+        
+          chainCdrData.residues.forEach(res => {
+            if (res.region !== 'Framework') {
+              const color = CDR_COLORS[res.region] || CDR_COLORS['Framework'];
+              viewer.setStyle(
+                { chain: chainId, resi: res.position },
+                { cartoon: { color } }
+              );
+            }
+          });
+        });
       }
 
-      viewer.setStyle({ chain: chain.chain_id }, style);
-    });
+      if ((colorMode === 'interface' || colorMode === 'contacts') && residueProperties.length > 0) {
+        residueProperties.forEach(res => {
+          if (!visibleChains.has(res.chain)) return;
 
-    if ((colorMode === 'interface' || colorMode === 'contacts') && residueProperties.length > 0) {
-      residueProperties.forEach(res => {
-        if (!visibleChains.has(res.chain)) return;
-
-        if (colorMode === 'interface' && res.is_interface) {
-          let color = 'yellow';
-          if (res.interaction_types.some(t => t.includes('H-bond'))) {
-            color = 'red';
-          } else if (res.interaction_types.some(t => t.includes('Salt'))) {
-            color = 'blue';
-          } else if (res.interaction_types.some(t => t.includes('Hydrophobic'))) {
-            color = 'orange';
+          if (colorMode === 'interface' && res.is_interface) {
+            let color = 'yellow';
+            if (res.interaction_types.some(t => t.includes('H-bond'))) {
+              color = 'red';
+            } else if (res.interaction_types.some(t => t.includes('Salt'))) {
+              color = 'blue';
+            } else if (res.interaction_types.some(t => t.includes('Hydrophobic'))) {
+              color = 'orange';
+            }
+            viewer.setStyle(
+              { chain: res.chain, resi: res.position },
+              { cartoon: { color }, stick: { color } }
+            );
           }
-          viewer.setStyle(
-            { chain: res.chain, resi: res.position },
-            { cartoon: { color }, stick: { color } }
-          );
-        }
 
-        if (colorMode === 'contacts' && res.contact_count > 0) {
-          const intensity = Math.min(res.contact_count / 20, 1);
-          const r = Math.round(255 * intensity);
-          const color = `rgb(${r}, ${255 - r}, 0)`;
-          viewer.setStyle(
-            { chain: res.chain, resi: res.position },
-            { cartoon: { color }, stick: { color } }
-          );
-        }
-      });
-    }
-  };
+          if (colorMode === 'contacts' && res.contact_count > 0) {
+            const intensity = Math.min(res.contact_count / 20, 1);
+            const r = Math.round(255 * intensity);
+            const color = `rgb(${r}, ${255 - r}, 0)`;
+            viewer.setStyle(
+              { chain: res.chain, resi: res.position },
+              { cartoon: { color }, stick: { color } }
+            );
+          }
+        });
+      }
+    };
 
   const toggleChainVisibility = (chainId: string) => {
     setVisibleChains(prev => {
@@ -519,13 +572,14 @@ function App() {
                       <SelectTrigger className="w-40">
                         <SelectValue />
                       </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="chain">Chain (Ab/Ag)</SelectItem>
-                        <SelectItem value="bfactor">B-factor</SelectItem>
-                        <SelectItem value="hydrophobicity">Hydrophobicity</SelectItem>
-                        <SelectItem value="interface">Interface</SelectItem>
-                        <SelectItem value="contacts">Contact Count</SelectItem>
-                      </SelectContent>
+                                            <SelectContent>
+                                              <SelectItem value="chain">Chain (Ab/Ag)</SelectItem>
+                                              <SelectItem value="cdr">CDR Regions</SelectItem>
+                                              <SelectItem value="bfactor">B-factor</SelectItem>
+                                              <SelectItem value="hydrophobicity">Hydrophobicity</SelectItem>
+                                              <SelectItem value="interface">Interface</SelectItem>
+                                              <SelectItem value="contacts">Contact Count</SelectItem>
+                                            </SelectContent>
                     </Select>
                   </div>
                 </CardDescription>
