@@ -85,18 +85,34 @@ interface ContextMenuState {
   resn?: string;
 }
 
+interface InteractionBreakdown {
+  primary_type: string;
+  primary_color: string;
+  max_strength: number;
+  categories: Record<string, number>;
+  colors: string[];
+}
+
 interface EpitopeHeatmapRow {
   position: number;
   residue: string;
-  antibodies: Record<string, { is_epitope: boolean; interaction_types: string[] }>;
+  antibodies: Record<string, { 
+    is_epitope: boolean; 
+    interaction_types: string[]; 
+    interaction_breakdown?: InteractionBreakdown;
+  }>;
+  combined_breakdown?: InteractionBreakdown;
 }
+
+type EpitopeColorMode = 'shared' | 'interaction' | 'strength';
 
 interface ParatopeResidue {
   position: number;
   residue: string;
   residue_1letter: string;
   region: string;
-  interaction_type: string;
+  interaction_types: string[];
+  interaction_breakdown?: InteractionBreakdown;
   contact_count: number;
   min_distance: number;
 }
@@ -144,8 +160,9 @@ function App() {
   const [chainDisplayStyles, setChainDisplayStyles] = useState<Record<string, DisplayStyle>>({});
   const [selectedResidue, setSelectedResidue] = useState<SelectedResidue | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>({ visible: false, x: 0, y: 0 });
-    const [showSurface, setShowSurface] = useState<Set<string>>(new Set());
-    const [alignmentResults, setAlignmentResults] = useState<AlignmentResults | null>(null);
+        const [showSurface, setShowSurface] = useState<Set<string>>(new Set());
+        const [alignmentResults, setAlignmentResults] = useState<AlignmentResults | null>(null);
+        const [epitopeColorMode, setEpitopeColorMode] = useState<EpitopeColorMode>('shared');
     const viewerRef = useRef<HTMLDivElement>(null);
   const viewerInstanceRef = useRef<any>(null);
   const surfaceIdsRef = useRef<Record<string, number>>({});
@@ -1090,7 +1107,21 @@ function App() {
                                       </div>
 
                                       <div>
-                                        <h3 className="font-semibold mb-3">Epitope Heatmap</h3>
+                                        <div className="flex items-center justify-between mb-3">
+                                          <h3 className="font-semibold">Epitope Heatmap</h3>
+                                          <div className="flex items-center gap-2">
+                                            <label className="text-sm text-gray-600">Color by:</label>
+                                            <select
+                                              value={epitopeColorMode}
+                                              onChange={(e) => setEpitopeColorMode(e.target.value as EpitopeColorMode)}
+                                              className="text-sm border rounded px-2 py-1"
+                                            >
+                                              <option value="shared">Shared Epitope</option>
+                                              <option value="interaction">Interaction Type</option>
+                                              <option value="strength">Contact Strength</option>
+                                            </select>
+                                          </div>
+                                        </div>
                                         {Object.entries(alignmentResults.epitope_heatmaps).map(([chainId, heatmapData]) => (
                                           <div key={chainId} className="mb-6">
                                             <h4 className="text-sm font-medium text-gray-700 mb-2">Antigen Chain {chainId}</h4>
@@ -1100,25 +1131,69 @@ function App() {
                                                   const isShared = heatmapData.shared_positions.includes(row.position);
                                                   const epitopeCount = Object.values(row.antibodies).filter(ab => ab.is_epitope).length;
                                                   const totalStructures = alignmentResults.summary.total_structures;
+                                                  const breakdown = row.combined_breakdown;
                                       
-                                                  let bgColor = 'bg-gray-100';
-                                                  if (epitopeCount > 0) {
-                                                    if (isShared) {
-                                                      bgColor = 'bg-red-500 text-white';
-                                                    } else if (epitopeCount === totalStructures - 1) {
-                                                      bgColor = 'bg-orange-400 text-white';
-                                                    } else if (epitopeCount >= totalStructures / 2) {
-                                                      bgColor = 'bg-yellow-400';
+                                                  let style: React.CSSProperties = {};
+                                                  let className = 'w-6 h-6 flex items-center justify-center text-xs font-mono rounded';
+                                                  let tooltipText = `${row.residue}${row.position}`;
+                                      
+                                                  if (epitopeColorMode === 'shared') {
+                                                    if (epitopeCount > 0) {
+                                                      if (isShared) {
+                                                        className += ' bg-red-500 text-white';
+                                                      } else if (epitopeCount === totalStructures - 1) {
+                                                        className += ' bg-orange-400 text-white';
+                                                      } else if (epitopeCount >= totalStructures / 2) {
+                                                        className += ' bg-yellow-400';
+                                                      } else {
+                                                        className += ' bg-yellow-200';
+                                                      }
                                                     } else {
-                                                      bgColor = 'bg-yellow-200';
+                                                      className += ' bg-gray-100';
                                                     }
+                                                    tooltipText += `: ${epitopeCount}/${totalStructures} structures`;
+                                                  } else if (epitopeColorMode === 'interaction' && breakdown) {
+                                                    if (epitopeCount > 0 && breakdown.colors && breakdown.colors.length > 0) {
+                                                      if (breakdown.colors.length === 1) {
+                                                        style.backgroundColor = breakdown.colors[0];
+                                                      } else {
+                                                        const segments = breakdown.colors.map((color, i) => {
+                                                          const start = (i / breakdown.colors.length) * 100;
+                                                          const end = ((i + 1) / breakdown.colors.length) * 100;
+                                                          return `${color} ${start}%, ${color} ${end}%`;
+                                                        }).join(', ');
+                                                        style.background = `linear-gradient(to right, ${segments})`;
+                                                      }
+                                                      const needsWhiteText = breakdown.primary_color && 
+                                                        ['#FF0000', '#FF6666', '#0000FF', '#800080'].includes(breakdown.primary_color);
+                                                      if (needsWhiteText) className += ' text-white';
+                                                    } else {
+                                                      className += ' bg-gray-100';
+                                                    }
+                                                    tooltipText += breakdown?.primary_type ? `: ${breakdown.primary_type}` : '';
+                                                  } else if (epitopeColorMode === 'strength' && breakdown) {
+                                                    if (epitopeCount > 0) {
+                                                      const strength = breakdown.max_strength || 0;
+                                                      const intensity = Math.min(strength / 4.0, 1.0);
+                                                      const r = Math.round(245 - intensity * 165);
+                                                      const g = Math.round(245 - intensity * 245);
+                                                      const b = Math.round(245 - intensity * 245);
+                                                      style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
+                                                      if (intensity > 0.5) className += ' text-white';
+                                                    } else {
+                                                      className += ' bg-gray-100';
+                                                    }
+                                                    tooltipText += breakdown?.max_strength ? `: strength ${breakdown.max_strength.toFixed(1)}` : '';
+                                                  } else {
+                                                    className += ' bg-gray-100';
                                                   }
                                       
                                                   return (
                                                     <div
                                                       key={row.position}
-                                                      className={`w-6 h-6 flex items-center justify-center text-xs font-mono rounded ${bgColor}`}
-                                                      title={`${row.residue}${row.position}: ${epitopeCount}/${totalStructures} structures`}
+                                                      className={className}
+                                                      style={style}
+                                                      title={tooltipText}
                                                     >
                                                       {row.residue}
                                                     </div>
@@ -1126,20 +1201,55 @@ function App() {
                                                 })}
                                               </div>
                                             </div>
-                                            <div className="flex gap-4 mt-2 text-xs text-gray-600">
-                                              <span className="flex items-center gap-1">
-                                                <div className="w-3 h-3 bg-red-500 rounded"></div> Shared epitope
-                                              </span>
-                                              <span className="flex items-center gap-1">
-                                                <div className="w-3 h-3 bg-orange-400 rounded"></div> Most structures
-                                              </span>
-                                              <span className="flex items-center gap-1">
-                                                <div className="w-3 h-3 bg-yellow-400 rounded"></div> Some structures
-                                              </span>
-                                              <span className="flex items-center gap-1">
-                                                <div className="w-3 h-3 bg-gray-100 rounded border"></div> Not epitope
-                                              </span>
-                                            </div>
+                                            {epitopeColorMode === 'shared' && (
+                                              <div className="flex gap-4 mt-2 text-xs text-gray-600">
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 bg-red-500 rounded"></div> Shared epitope
+                                                </span>
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 bg-orange-400 rounded"></div> Most structures
+                                                </span>
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 bg-yellow-400 rounded"></div> Some structures
+                                                </span>
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 bg-gray-100 rounded border"></div> Not epitope
+                                                </span>
+                                              </div>
+                                            )}
+                                            {epitopeColorMode === 'interaction' && (
+                                              <div className="flex flex-wrap gap-3 mt-2 text-xs text-gray-600">
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 rounded" style={{backgroundColor: '#FF0000'}}></div> Strong H-bond
+                                                </span>
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 rounded" style={{backgroundColor: '#FF6666'}}></div> H-bond
+                                                </span>
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 rounded" style={{backgroundColor: '#0000FF'}}></div> Salt bridge
+                                                </span>
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 rounded" style={{backgroundColor: '#800080'}}></div> Pi-Pi
+                                                </span>
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 rounded" style={{backgroundColor: '#90EE90'}}></div> Hydrophobic
+                                                </span>
+                                                <span className="flex items-center gap-1">
+                                                  <div className="w-3 h-3 rounded" style={{backgroundColor: '#808080'}}></div> Van der Waals
+                                                </span>
+                                              </div>
+                                            )}
+                                            {epitopeColorMode === 'strength' && (
+                                              <div className="flex items-center gap-2 mt-2 text-xs text-gray-600">
+                                                <span>Contact Strength:</span>
+                                                <div className="flex items-center">
+                                                  <div className="w-16 h-3 rounded" style={{background: 'linear-gradient(to right, #F5F5F5, #FF0000)'}}></div>
+                                                  <span className="ml-1">0</span>
+                                                  <span className="ml-2">→</span>
+                                                  <span className="ml-2">4</span>
+                                                </div>
+                                              </div>
+                                            )}
                                           </div>
                                         ))}
                                       </div>
@@ -1186,14 +1296,78 @@ function App() {
                                               </div>
                                             </div>
                                             {Object.entries(structure.paratope_data).map(([chain, pdata]) => (
-                                              <div key={chain} className="mt-2 text-sm">
-                                                <span className="text-gray-600">Chain {chain} ({pdata.chain_type}):</span>
-                                                <span className="font-mono ml-2">
-                                                  {pdata.total_paratope_residues} paratope residues
-                                                  (CDR1: {pdata.cdr_contact_summary.CDR1}, 
-                                                   CDR2: {pdata.cdr_contact_summary.CDR2}, 
-                                                   CDR3: {pdata.cdr_contact_summary.CDR3})
-                                                </span>
+                                              <div key={chain} className="mt-3">
+                                                <div className="text-sm">
+                                                  <span className="text-gray-600">Chain {chain} ({pdata.chain_type}):</span>
+                                                  <span className="font-mono ml-2">
+                                                    {pdata.total_paratope_residues} paratope residues
+                                                    (CDR1: {pdata.cdr_contact_summary.CDR1}, 
+                                                     CDR2: {pdata.cdr_contact_summary.CDR2}, 
+                                                     CDR3: {pdata.cdr_contact_summary.CDR3})
+                                                  </span>
+                                                </div>
+                                                <div className="mt-2 overflow-x-auto">
+                                                  <div className="flex flex-wrap gap-1">
+                                                    {pdata.paratope_residues.map((res) => {
+                                                      const breakdown = res.interaction_breakdown;
+                                                      let style: React.CSSProperties = {};
+                                                      let className = 'w-6 h-6 flex items-center justify-center text-xs font-mono rounded';
+                                                      
+                                                      if (epitopeColorMode === 'interaction' && breakdown) {
+                                                        if (breakdown.colors && breakdown.colors.length > 0) {
+                                                          if (breakdown.colors.length === 1) {
+                                                            style.backgroundColor = breakdown.colors[0];
+                                                          } else {
+                                                            const segments = breakdown.colors.map((color, i) => {
+                                                              const start = (i / breakdown.colors.length) * 100;
+                                                              const end = ((i + 1) / breakdown.colors.length) * 100;
+                                                              return `${color} ${start}%, ${color} ${end}%`;
+                                                            }).join(', ');
+                                                            style.background = `linear-gradient(to right, ${segments})`;
+                                                          }
+                                                          const needsWhiteText = breakdown.primary_color && 
+                                                            ['#FF0000', '#FF6666', '#0000FF', '#800080'].includes(breakdown.primary_color);
+                                                          if (needsWhiteText) className += ' text-white';
+                                                        } else {
+                                                          className += ' bg-gray-200';
+                                                        }
+                                                      } else if (epitopeColorMode === 'strength' && breakdown) {
+                                                        const strength = breakdown.max_strength || 0;
+                                                        const intensity = Math.min(strength / 4.0, 1.0);
+                                                        const r = Math.round(245 - intensity * 165);
+                                                        const g = Math.round(245 - intensity * 245);
+                                                        const b = Math.round(245 - intensity * 245);
+                                                        style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
+                                                        if (intensity > 0.5) className += ' text-white';
+                                                      } else {
+                                                        const regionColors: Record<string, string> = {
+                                                          'CDR1': 'bg-red-200',
+                                                          'CDR2': 'bg-teal-200',
+                                                          'CDR3': 'bg-yellow-200',
+                                                          'Framework': 'bg-gray-200'
+                                                        };
+                                                        className += ` ${regionColors[res.region] || 'bg-gray-200'}`;
+                                                      }
+                                                      
+                                                      const tooltipText = epitopeColorMode === 'interaction' && breakdown?.primary_type
+                                                        ? `${res.residue_1letter}${res.position} (${res.region}): ${breakdown.primary_type}`
+                                                        : epitopeColorMode === 'strength' && breakdown?.max_strength
+                                                        ? `${res.residue_1letter}${res.position} (${res.region}): strength ${breakdown.max_strength.toFixed(1)}`
+                                                        : `${res.residue_1letter}${res.position} (${res.region})`;
+                                                      
+                                                      return (
+                                                        <div
+                                                          key={res.position}
+                                                          className={className}
+                                                          style={style}
+                                                          title={tooltipText}
+                                                        >
+                                                          {res.residue_1letter}
+                                                        </div>
+                                                      );
+                                                    })}
+                                                  </div>
+                                                </div>
                                               </div>
                                             ))}
                                             {!structure.is_reference && Object.entries(structure.sequence_alignments).map(([chain, alignment]) => (

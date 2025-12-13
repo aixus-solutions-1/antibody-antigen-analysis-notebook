@@ -44,6 +44,134 @@ KABAT_CDR_RANGES = {
     'Light': {'CDR1': (24, 34), 'CDR2': (50, 56), 'CDR3': (89, 97)}
 }
 
+INTERACTION_COLORS = {
+    'Strong H-bond': '#FF0000',
+    'H-bond': '#FF6666',
+    'Weak H-bond': '#FFB3B3',
+    'Salt bridge': '#0000FF',
+    'Pi-Pi interaction': '#800080',
+    'Hydrophobic': '#90EE90',
+    'Van der Waals': '#808080',
+    'Close contact': '#C0C0C0',
+    'Distant contact': '#E0E0E0',
+    'No interaction': '#F5F5F5'
+}
+
+INTERACTION_VALUES = {
+    'Strong H-bond': 4.0,
+    'H-bond': 3.0,
+    'Weak H-bond': 2.5,
+    'Salt bridge': 2.0,
+    'Pi-Pi interaction': 1.5,
+    'Hydrophobic': 1.0,
+    'Van der Waals': 0.5,
+    'Close contact': 0.3,
+    'Distant contact': 0.1
+}
+
+INTERACTION_PRIORITY = [
+    'Strong H-bond', 'H-bond', 'Weak H-bond', 'Salt bridge',
+    'Pi-Pi interaction', 'Hydrophobic', 'Van der Waals',
+    'Close contact', 'Distant contact'
+]
+
+
+def canonical_category(interaction_type: str) -> str:
+    """Normalize interaction type string to canonical category for color/strength mapping"""
+    if not interaction_type:
+        return 'No interaction'
+    
+    itype = interaction_type.lower()
+    
+    if 'strong' in itype and 'h-bond' in itype:
+        return 'Strong H-bond'
+    elif 'weak' in itype and 'h-bond' in itype:
+        return 'Weak H-bond'
+    elif 'h-bond' in itype or 'hydrogen' in itype:
+        return 'H-bond'
+    elif 'salt' in itype or 'ionic' in itype:
+        return 'Salt bridge'
+    elif 'pi-pi' in itype or 'π-π' in itype or 'aromatic' in itype:
+        return 'Pi-Pi interaction'
+    elif 'hydrophobic' in itype:
+        return 'Hydrophobic'
+    elif 'van der waals' in itype or 'vdw' in itype:
+        return 'Van der Waals'
+    elif 'close' in itype:
+        return 'Close contact'
+    elif 'distant' in itype:
+        return 'Distant contact'
+    
+    return 'Distant contact'
+
+
+def get_interaction_color(interaction_type: str) -> str:
+    """Get color for an interaction type"""
+    category = canonical_category(interaction_type)
+    return INTERACTION_COLORS.get(category, INTERACTION_COLORS['No interaction'])
+
+
+def get_interaction_strength(interaction_type: str) -> float:
+    """Get strength value for an interaction type"""
+    category = canonical_category(interaction_type)
+    return INTERACTION_VALUES.get(category, 0.0)
+
+
+def get_primary_interaction_type(interaction_types: List[str]) -> str:
+    """Get the primary (highest priority) interaction type from a list"""
+    if not interaction_types:
+        return 'No interaction'
+    
+    for priority_type in INTERACTION_PRIORITY:
+        for itype in interaction_types:
+            if canonical_category(itype) == priority_type:
+                return priority_type
+    
+    return canonical_category(interaction_types[0]) if interaction_types else 'No interaction'
+
+
+def get_interaction_breakdown(interaction_types: List[str]) -> Dict[str, Any]:
+    """Get a breakdown of interaction types with colors and strengths"""
+    if not interaction_types:
+        return {
+            'primary_type': 'No interaction',
+            'primary_color': INTERACTION_COLORS['No interaction'],
+            'max_strength': 0.0,
+            'categories': {},
+            'colors': []
+        }
+    
+    category_counts = defaultdict(int)
+    for itype in interaction_types:
+        category = canonical_category(itype)
+        category_counts[category] += 1
+    
+    primary_type = get_primary_interaction_type(interaction_types)
+    max_strength = max(get_interaction_strength(itype) for itype in interaction_types)
+    
+    sorted_categories = sorted(
+        category_counts.items(),
+        key=lambda x: (INTERACTION_VALUES.get(x[0], 0), x[1]),
+        reverse=True
+    )
+    
+    colors = []
+    for category, count in sorted_categories:
+        colors.append({
+            'category': category,
+            'color': INTERACTION_COLORS.get(category, '#E0E0E0'),
+            'count': count,
+            'strength': INTERACTION_VALUES.get(category, 0.0)
+        })
+    
+    return {
+        'primary_type': primary_type,
+        'primary_color': INTERACTION_COLORS.get(primary_type, '#E0E0E0'),
+        'max_strength': max_strength,
+        'categories': dict(category_counts),
+        'colors': colors
+    }
+
 AA_3TO1 = {
     'ALA': 'A', 'ARG': 'R', 'ASN': 'N', 'ASP': 'D', 'CYS': 'C',
     'GLN': 'Q', 'GLU': 'E', 'GLY': 'G', 'HIS': 'H', 'ILE': 'I',
@@ -773,21 +901,46 @@ def get_paratope_cdr_mapping(structure, antibody_chains: List[str],
         sequence_dict = extract_chain_sequence(structure, chain_id)
         cdr_map = identify_cdr_regions(sequence_dict, chain_type)
         
-        paratope_residues = []
+        residue_interactions = defaultdict(list)
+        residue_info = {}
+        
         if not interaction_summary.empty:
             ab_residues = interaction_summary[interaction_summary['ab_chain'] == chain_id]
             for _, row in ab_residues.iterrows():
                 pos = int(row['ab_position'])
-                region = cdr_map.get(pos, 'Framework')
-                paratope_residues.append({
-                    'position': pos,
-                    'residue': row['ab_residue'],
-                    'residue_1letter': AA_3TO1.get(row['ab_residue'], 'X'),
-                    'region': region,
-                    'interaction_type': row['primary_interaction'],
-                    'contact_count': int(row['num_atomic_contacts']),
-                    'min_distance': float(row['min_distance'])
-                })
+                residue_interactions[pos].append(row['primary_interaction'])
+                
+                if pos not in residue_info:
+                    residue_info[pos] = {
+                        'residue': row['ab_residue'],
+                        'residue_1letter': AA_3TO1.get(row['ab_residue'], 'X'),
+                        'region': cdr_map.get(pos, 'Framework'),
+                        'min_distance': float(row['min_distance']),
+                        'contact_count': int(row['num_atomic_contacts'])
+                    }
+                else:
+                    residue_info[pos]['min_distance'] = min(
+                        residue_info[pos]['min_distance'], 
+                        float(row['min_distance'])
+                    )
+                    residue_info[pos]['contact_count'] += int(row['num_atomic_contacts'])
+        
+        paratope_residues = []
+        for pos in sorted(residue_info.keys()):
+            info = residue_info[pos]
+            interaction_types = residue_interactions[pos]
+            interaction_breakdown = get_interaction_breakdown(interaction_types)
+            
+            paratope_residues.append({
+                'position': pos,
+                'residue': info['residue'],
+                'residue_1letter': info['residue_1letter'],
+                'region': info['region'],
+                'interaction_types': interaction_types,
+                'interaction_breakdown': interaction_breakdown,
+                'contact_count': info['contact_count'],
+                'min_distance': info['min_distance']
+            })
         
         cdr_contact_summary = {'CDR1': 0, 'CDR2': 0, 'CDR3': 0, 'Framework': 0}
         for res in paratope_residues:
@@ -797,7 +950,9 @@ def get_paratope_cdr_mapping(structure, antibody_chains: List[str],
             'chain_type': chain_type,
             'paratope_residues': paratope_residues,
             'cdr_contact_summary': cdr_contact_summary,
-            'total_paratope_residues': len(paratope_residues)
+            'total_paratope_residues': len(paratope_residues),
+            'interaction_colors': INTERACTION_COLORS,
+            'interaction_values': INTERACTION_VALUES
         }
     
     return paratope_data
@@ -816,6 +971,8 @@ def create_epitope_heatmap_data(epitope_data_list: List[Dict],
             'antibodies': {}
         }
         
+        all_interactions_for_position = []
+        
         for data in epitope_data_list:
             structure_id = data['structure_id']
             epitope_positions = {r['position'] for r in data.get('epitope_residues', [])}
@@ -826,12 +983,19 @@ def create_epitope_heatmap_data(epitope_data_list: List[Dict],
                 for r in data.get('epitope_residues', []):
                     if r['position'] == pos:
                         interaction_types = r.get('interactions', [])
+                        all_interactions_for_position.extend(interaction_types)
                         break
+            
+            interaction_breakdown = get_interaction_breakdown(interaction_types)
             
             row['antibodies'][structure_id] = {
                 'is_epitope': is_epitope,
-                'interaction_types': interaction_types
+                'interaction_types': interaction_types,
+                'interaction_breakdown': interaction_breakdown
             }
+        
+        combined_breakdown = get_interaction_breakdown(all_interactions_for_position)
+        row['combined_breakdown'] = combined_breakdown
         
         heatmap_data.append(row)
     
@@ -843,5 +1007,7 @@ def create_epitope_heatmap_data(epitope_data_list: List[Dict],
     return {
         'heatmap': heatmap_data,
         'shared_positions': shared_epitope_positions,
-        'total_positions': len(antigen_positions)
+        'total_positions': len(antigen_positions),
+        'interaction_colors': INTERACTION_COLORS,
+        'interaction_values': INTERACTION_VALUES
     }
