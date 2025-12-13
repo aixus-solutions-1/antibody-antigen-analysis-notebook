@@ -1,0 +1,729 @@
+import { useState, useEffect, useRef, useCallback } from 'react';
+import axios from 'axios';
+import './App.css';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
+import { Upload, Trash2, Eye, BarChart3, Layers, FlaskConical } from 'lucide-react';
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+
+interface ChainInfo {
+  chain_id: string;
+  residue_count: number;
+  atom_count: number;
+}
+
+interface Structure {
+  structure_id: string;
+  filename: string;
+  chains: ChainInfo[];
+}
+
+interface AnalysisResult {
+  structure_id: string;
+  filename: string;
+  bsa: { BSA: number; SASA_complex: number; SASA_antibody: number; SASA_antigen: number };
+  interaction_counts: Record<string, number>;
+  total_interactions: number;
+  b_factors: {
+    antibody: { mean: number; std: number; min: number; max: number };
+    antigen: { mean: number; std: number; min: number; max: number };
+  };
+  cdr_sequences: Record<string, { CDR1: string; CDR2: string; CDR3: string }>;
+  hydrophobicity: { antibody_interface: number; antigen_interface: number; combined: number };
+  water_count: number;
+  nonpolar_contact_count: number;
+}
+
+interface ResidueProperty {
+  chain: string;
+  position: number;
+  residue: string;
+  residue_1letter: string;
+  b_factor: number;
+  hydrophobicity: number;
+  is_interface: boolean;
+  interaction_types: string[];
+  contact_count: number;
+}
+
+type ColorMode = 'chain' | 'bfactor' | 'hydrophobicity' | 'interface' | 'contacts';
+
+function App() {
+  const [structures, setStructures] = useState<Structure[]>([]);
+  const [selectedStructure, setSelectedStructure] = useState<string | null>(null);
+  const [antibodyChains, setAntibodyChains] = useState<string[]>([]);
+  const [antigenChains, setAntigenChains] = useState<string[]>([]);
+  const [chainTypes, setChainTypes] = useState<Record<string, string>>({});
+  const [analysisResults, setAnalysisResults] = useState<AnalysisResult[]>([]);
+  const [comparisonResults, setComparisonResults] = useState<any>(null);
+  const [residueProperties, setResidueProperties] = useState<ResidueProperty[]>([]);
+  const [pdbContent, setPdbContent] = useState<string>('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [colorMode, setColorMode] = useState<ColorMode>('chain');
+  const [visibleChains, setVisibleChains] = useState<Set<string>>(new Set());
+  const viewerRef = useRef<HTMLDivElement>(null);
+  const viewerInstanceRef = useRef<any>(null);
+
+  const fetchStructures = useCallback(async () => {
+    try {
+      const response = await axios.get(`${API_URL}/structures`);
+      setStructures(response.data.structures);
+    } catch (err) {
+      console.error('Failed to fetch structures:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchStructures();
+  }, [fetchStructures]);
+
+  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (!files) return;
+
+    setLoading(true);
+    setError(null);
+
+    for (const file of Array.from(files)) {
+      const formData = new FormData();
+      formData.append('file', file);
+
+      try {
+        await axios.post(`${API_URL}/upload`, formData, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+      } catch (err: any) {
+        setError(`Failed to upload ${file.name}: ${err.response?.data?.detail || err.message}`);
+      }
+    }
+
+    await fetchStructures();
+    setLoading(false);
+  };
+
+  const handleDeleteStructure = async (structureId: string) => {
+    try {
+      await axios.delete(`${API_URL}/structures/${structureId}`);
+      await fetchStructures();
+      if (selectedStructure === structureId) {
+        setSelectedStructure(null);
+        setPdbContent('');
+      }
+    } catch (err: any) {
+      setError(`Failed to delete: ${err.response?.data?.detail || err.message}`);
+    }
+  };
+
+  const handleSelectStructure = async (structureId: string) => {
+    setSelectedStructure(structureId);
+    const structure = structures.find(s => s.structure_id === structureId);
+    if (structure) {
+      const chainIds = structure.chains.map(c => c.chain_id);
+      setVisibleChains(new Set(chainIds));
+    }
+
+    try {
+      const response = await axios.get(`${API_URL}/pdb-content/${structureId}`);
+      setPdbContent(response.data.pdb_content);
+    } catch (err: any) {
+      setError(`Failed to load PDB: ${err.response?.data?.detail || err.message}`);
+    }
+  };
+
+  const handleAnalyze = async () => {
+    if (!selectedStructure || antibodyChains.length === 0 || antigenChains.length === 0) {
+      setError('Please select a structure and specify antibody and antigen chains');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+
+    try {
+      const response = await axios.post(`${API_URL}/analyze`, {
+        structure_id: selectedStructure,
+        antibody_chains: antibodyChains,
+        antigen_chains: antigenChains,
+        chain_types: chainTypes,
+      });
+
+      setAnalysisResults([response.data]);
+
+      const propsResponse = await axios.post(`${API_URL}/residue-properties/${selectedStructure}`, {
+        antibody_chains: antibodyChains,
+        antigen_chains: antigenChains,
+        chain_types: chainTypes,
+      });
+      setResidueProperties(propsResponse.data.residues);
+    } catch (err: any) {
+      setError(`Analysis failed: ${err.response?.data?.detail || err.message}`);
+    }
+
+    setLoading(false);
+  };
+
+  const handleCompare = async () => {
+    const selectedIds = structures.filter(s => 
+      document.querySelector<HTMLInputElement>(`#compare-${s.structure_id}`)?.checked
+    ).map(s => s.structure_id);
+
+    if (selectedIds.length < 2) {
+      setError('Please select at least 2 structures to compare');
+      return;
+    }
+
+    if (antibodyChains.length === 0 || antigenChains.length === 0) {
+      setError('Please specify antibody and antigen chains');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+
+    try {
+      const response = await axios.post(`${API_URL}/compare`, {
+        structure_ids: selectedIds,
+        antibody_chains: antibodyChains,
+        antigen_chains: antigenChains,
+        chain_types: chainTypes,
+      });
+
+      setComparisonResults(response.data);
+      setAnalysisResults(response.data.structures);
+    } catch (err: any) {
+      setError(`Comparison failed: ${err.response?.data?.detail || err.message}`);
+    }
+
+    setLoading(false);
+  };
+
+  useEffect(() => {
+    if (!viewerRef.current || !pdbContent) return;
+
+    const init3Dmol = async () => {
+      const $3Dmol = (window as any).$3Dmol;
+      if (!$3Dmol) {
+        const script = document.createElement('script');
+        script.src = 'https://3dmol.org/build/3Dmol-min.js';
+        script.onload = () => initViewer();
+        document.head.appendChild(script);
+      } else {
+        initViewer();
+      }
+    };
+
+    const initViewer = () => {
+      const $3Dmol = (window as any).$3Dmol;
+      if (!$3Dmol || !viewerRef.current) return;
+
+      if (viewerInstanceRef.current) {
+        viewerInstanceRef.current.clear();
+      } else {
+        viewerInstanceRef.current = $3Dmol.createViewer(viewerRef.current, {
+          backgroundColor: 'white',
+        });
+      }
+
+      const viewer = viewerInstanceRef.current;
+      viewer.addModel(pdbContent, 'pdb');
+      applyVisualization(viewer);
+      viewer.zoomTo();
+      viewer.render();
+    };
+
+    init3Dmol();
+  }, [pdbContent]);
+
+  useEffect(() => {
+    if (!viewerInstanceRef.current || !pdbContent) return;
+    applyVisualization(viewerInstanceRef.current);
+    viewerInstanceRef.current.render();
+  }, [colorMode, visibleChains, residueProperties, antibodyChains, antigenChains]);
+
+  const applyVisualization = (viewer: any) => {
+    viewer.setStyle({}, { cartoon: { hidden: true } });
+
+    const structure = structures.find(s => s.structure_id === selectedStructure);
+    if (!structure) return;
+
+    structure.chains.forEach(chain => {
+      if (!visibleChains.has(chain.chain_id)) return;
+
+      const isAntibody = antibodyChains.includes(chain.chain_id);
+      const isAntigen = antigenChains.includes(chain.chain_id);
+
+      let style: any = { cartoon: {} };
+
+      switch (colorMode) {
+        case 'chain':
+          if (isAntibody) {
+            style.cartoon.color = 'blue';
+          } else if (isAntigen) {
+            style.cartoon.color = 'green';
+          } else {
+            style.cartoon.color = 'gray';
+          }
+          break;
+        case 'bfactor':
+          style.cartoon.colorscheme = { prop: 'b', gradient: 'roygb', min: 0, max: 100 };
+          break;
+        case 'hydrophobicity':
+          style.cartoon.colorscheme = 'hydrophobicity';
+          break;
+        case 'interface':
+          style.cartoon.color = 'lightgray';
+          break;
+        case 'contacts':
+          style.cartoon.color = 'lightgray';
+          break;
+      }
+
+      viewer.setStyle({ chain: chain.chain_id }, style);
+    });
+
+    if ((colorMode === 'interface' || colorMode === 'contacts') && residueProperties.length > 0) {
+      residueProperties.forEach(res => {
+        if (!visibleChains.has(res.chain)) return;
+
+        if (colorMode === 'interface' && res.is_interface) {
+          let color = 'yellow';
+          if (res.interaction_types.some(t => t.includes('H-bond'))) {
+            color = 'red';
+          } else if (res.interaction_types.some(t => t.includes('Salt'))) {
+            color = 'blue';
+          } else if (res.interaction_types.some(t => t.includes('Hydrophobic'))) {
+            color = 'orange';
+          }
+          viewer.setStyle(
+            { chain: res.chain, resi: res.position },
+            { cartoon: { color }, stick: { color } }
+          );
+        }
+
+        if (colorMode === 'contacts' && res.contact_count > 0) {
+          const intensity = Math.min(res.contact_count / 20, 1);
+          const r = Math.round(255 * intensity);
+          const color = `rgb(${r}, ${255 - r}, 0)`;
+          viewer.setStyle(
+            { chain: res.chain, resi: res.position },
+            { cartoon: { color }, stick: { color } }
+          );
+        }
+      });
+    }
+  };
+
+  const toggleChainVisibility = (chainId: string) => {
+    setVisibleChains(prev => {
+      const next = new Set(prev);
+      if (next.has(chainId)) {
+        next.delete(chainId);
+      } else {
+        next.add(chainId);
+      }
+      return next;
+    });
+  };
+
+  const toggleChainAssignment = (chainId: string, type: 'antibody' | 'antigen') => {
+    if (type === 'antibody') {
+      setAntibodyChains(prev => 
+        prev.includes(chainId) ? prev.filter(c => c !== chainId) : [...prev, chainId]
+      );
+      setAntigenChains(prev => prev.filter(c => c !== chainId));
+    } else {
+      setAntigenChains(prev => 
+        prev.includes(chainId) ? prev.filter(c => c !== chainId) : [...prev, chainId]
+      );
+      setAntibodyChains(prev => prev.filter(c => c !== chainId));
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50">
+      <header className="bg-white shadow-sm border-b">
+        <div className="max-w-7xl mx-auto px-4 py-4">
+          <h1 className="text-2xl font-bold text-gray-900 flex items-center gap-2">
+            <FlaskConical className="h-6 w-6 text-blue-600" />
+            Antibody-Antigen Structure Analysis
+          </h1>
+          <p className="text-gray-600 text-sm mt-1">
+            Upload PDB structures, analyze interactions, and compare properties
+          </p>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-4 py-6">
+        {error && (
+          <div className="mb-4 p-4 bg-red-50 border border-red-200 rounded-lg text-red-700">
+            {error}
+            <button onClick={() => setError(null)} className="ml-2 text-red-500 hover:text-red-700">
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="lg:col-span-1 space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Upload className="h-5 w-5" />
+                  Upload Structures
+                </CardTitle>
+                <CardDescription>Upload PDB or mmCIF files</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <Input
+                  type="file"
+                  accept=".pdb,.cif,.ent"
+                  multiple
+                  onChange={handleFileUpload}
+                  disabled={loading}
+                  className="cursor-pointer"
+                />
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Layers className="h-5 w-5" />
+                  Structures ({structures.length})
+                </CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2 max-h-64 overflow-y-auto">
+                {structures.map(structure => (
+                  <div
+                    key={structure.structure_id}
+                    className={`p-3 rounded-lg border cursor-pointer transition-colors ${
+                      selectedStructure === structure.structure_id
+                        ? 'bg-blue-50 border-blue-300'
+                        : 'bg-white hover:bg-gray-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div onClick={() => handleSelectStructure(structure.structure_id)} className="flex-1">
+                        <p className="font-medium text-sm">{structure.filename}</p>
+                        <p className="text-xs text-gray-500">
+                          Chains: {structure.chains.map(c => c.chain_id).join(', ')}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Checkbox
+                          id={`compare-${structure.structure_id}`}
+                          className="h-4 w-4"
+                        />
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleDeleteStructure(structure.structure_id)}
+                        >
+                          <Trash2 className="h-4 w-4 text-red-500" />
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                {structures.length === 0 && (
+                  <p className="text-gray-500 text-sm text-center py-4">
+                    No structures uploaded yet
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+
+            {selectedStructure && (
+              <Card>
+                <CardHeader>
+                  <CardTitle>Chain Configuration</CardTitle>
+                  <CardDescription>Assign chains to antibody or antigen</CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  {structures
+                    .find(s => s.structure_id === selectedStructure)
+                    ?.chains.map(chain => (
+                      <div key={chain.chain_id} className="flex items-center justify-between p-2 bg-gray-50 rounded">
+                        <div className="flex items-center gap-2">
+                          <Checkbox
+                            checked={visibleChains.has(chain.chain_id)}
+                            onCheckedChange={() => toggleChainVisibility(chain.chain_id)}
+                          />
+                          <span className="font-mono font-bold">{chain.chain_id}</span>
+                          <span className="text-xs text-gray-500">({chain.residue_count} res)</span>
+                        </div>
+                        <div className="flex gap-1">
+                          <Button
+                            size="sm"
+                            variant={antibodyChains.includes(chain.chain_id) ? 'default' : 'outline'}
+                            onClick={() => toggleChainAssignment(chain.chain_id, 'antibody')}
+                            className="text-xs h-7"
+                          >
+                            Ab
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={antigenChains.includes(chain.chain_id) ? 'default' : 'outline'}
+                            onClick={() => toggleChainAssignment(chain.chain_id, 'antigen')}
+                            className="text-xs h-7"
+                          >
+                            Ag
+                          </Button>
+                          {antibodyChains.includes(chain.chain_id) && (
+                            <Select
+                              value={chainTypes[chain.chain_id] || 'Heavy'}
+                              onValueChange={(v) => setChainTypes(prev => ({ ...prev, [chain.chain_id]: v }))}
+                            >
+                              <SelectTrigger className="w-16 h-7 text-xs">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="Heavy">H</SelectItem>
+                                <SelectItem value="Light">L</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  <div className="flex gap-2 mt-4">
+                    <Button onClick={handleAnalyze} disabled={loading} className="flex-1">
+                      <Eye className="h-4 w-4 mr-2" />
+                      Analyze
+                    </Button>
+                    <Button onClick={handleCompare} disabled={loading} variant="outline" className="flex-1">
+                      <BarChart3 className="h-4 w-4 mr-2" />
+                      Compare
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </div>
+
+          <div className="lg:col-span-2 space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>3D Structure Viewer</CardTitle>
+                <CardDescription>
+                  <div className="flex items-center gap-4 mt-2">
+                    <Label>Color by:</Label>
+                    <Select value={colorMode} onValueChange={(v) => setColorMode(v as ColorMode)}>
+                      <SelectTrigger className="w-40">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="chain">Chain (Ab/Ag)</SelectItem>
+                        <SelectItem value="bfactor">B-factor</SelectItem>
+                        <SelectItem value="hydrophobicity">Hydrophobicity</SelectItem>
+                        <SelectItem value="interface">Interface</SelectItem>
+                        <SelectItem value="contacts">Contact Count</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <div
+                  ref={viewerRef}
+                  className="w-full h-96 border rounded-lg bg-white"
+                  style={{ position: 'relative' }}
+                />
+                {!pdbContent && (
+                  <div className="absolute inset-0 flex items-center justify-center text-gray-400">
+                    Select a structure to view
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            {analysisResults.length > 0 && (
+              <Tabs defaultValue="summary" className="w-full">
+                <TabsList className="grid w-full grid-cols-4">
+                  <TabsTrigger value="summary">Summary</TabsTrigger>
+                  <TabsTrigger value="interactions">Interactions</TabsTrigger>
+                  <TabsTrigger value="cdr">CDR Sequences</TabsTrigger>
+                  <TabsTrigger value="comparison">Comparison</TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="summary">
+                  <Card>
+                    <CardContent className="pt-6">
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                        {analysisResults.map(result => (
+                          <div key={result.structure_id} className="space-y-4">
+                            <h3 className="font-semibold text-sm border-b pb-2">{result.filename}</h3>
+                            <div className="space-y-2 text-sm">
+                              <div className="flex justify-between">
+                                <span className="text-gray-600">BSA:</span>
+                                <span className="font-mono">{result.bsa.BSA.toFixed(1)} A^2</span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-gray-600">Interactions:</span>
+                                <span className="font-mono">{result.total_interactions}</span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-gray-600">Water count:</span>
+                                <span className="font-mono">{result.water_count}</span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-gray-600">Hydrophobicity:</span>
+                                <span className="font-mono">{result.hydrophobicity.combined.toFixed(2)}</span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-gray-600">Ab B-factor:</span>
+                                <span className="font-mono">{result.b_factors.antibody.mean.toFixed(1)}</span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span className="text-gray-600">Ag B-factor:</span>
+                                <span className="font-mono">{result.b_factors.antigen.mean.toFixed(1)}</span>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </CardContent>
+                  </Card>
+                </TabsContent>
+
+                <TabsContent value="interactions">
+                  <Card>
+                    <CardContent className="pt-6">
+                      {analysisResults.map(result => (
+                        <div key={result.structure_id} className="mb-6">
+                          <h3 className="font-semibold mb-3">{result.filename}</h3>
+                          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                            {Object.entries(result.interaction_counts).map(([type, count]) => (
+                              <div key={type} className="p-2 bg-gray-50 rounded text-sm">
+                                <span className="text-gray-600">{type}:</span>
+                                <span className="font-mono ml-2">{count}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </CardContent>
+                  </Card>
+                </TabsContent>
+
+                <TabsContent value="cdr">
+                  <Card>
+                    <CardContent className="pt-6">
+                      {analysisResults.map(result => (
+                        <div key={result.structure_id} className="mb-6">
+                          <h3 className="font-semibold mb-3">{result.filename}</h3>
+                          {Object.entries(result.cdr_sequences).map(([chain, cdrs]) => (
+                            <div key={chain} className="mb-4">
+                              <h4 className="text-sm font-medium text-gray-700 mb-2">Chain {chain}</h4>
+                              <div className="space-y-1 font-mono text-sm">
+                                <div><span className="text-gray-500">CDR1:</span> {cdrs.CDR1 || '-'}</div>
+                                <div><span className="text-gray-500">CDR2:</span> {cdrs.CDR2 || '-'}</div>
+                                <div><span className="text-gray-500">CDR3:</span> {cdrs.CDR3 || '-'}</div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </CardContent>
+                  </Card>
+                </TabsContent>
+
+                <TabsContent value="comparison">
+                  <Card>
+                    <CardContent className="pt-6">
+                      {comparisonResults ? (
+                        <div className="space-y-6">
+                          <div>
+                            <h3 className="font-semibold mb-3">Summary Statistics</h3>
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+                              <div className="p-3 bg-blue-50 rounded">
+                                <div className="text-gray-600">BSA Range</div>
+                                <div className="font-mono">
+                                  {comparisonResults.summary.bsa_range.min.toFixed(0)} - {comparisonResults.summary.bsa_range.max.toFixed(0)} A^2
+                                </div>
+                              </div>
+                              <div className="p-3 bg-green-50 rounded">
+                                <div className="text-gray-600">Interactions</div>
+                                <div className="font-mono">
+                                  {comparisonResults.summary.interaction_count_range.min} - {comparisonResults.summary.interaction_count_range.max}
+                                </div>
+                              </div>
+                              <div className="p-3 bg-yellow-50 rounded">
+                                <div className="text-gray-600">Water Count</div>
+                                <div className="font-mono">
+                                  {comparisonResults.summary.water_count_range.min} - {comparisonResults.summary.water_count_range.max}
+                                </div>
+                              </div>
+                              <div className="p-3 bg-purple-50 rounded">
+                                <div className="text-gray-600">Hydrophobicity</div>
+                                <div className="font-mono">
+                                  {comparisonResults.summary.hydrophobicity_range.min.toFixed(2)} - {comparisonResults.summary.hydrophobicity_range.max.toFixed(2)}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {Object.keys(comparisonResults.rmsd_matrix).length > 0 && (
+                            <div>
+                              <h3 className="font-semibold mb-3">RMSD Matrix</h3>
+                              <div className="overflow-x-auto">
+                                <table className="min-w-full text-sm">
+                                  <thead>
+                                    <tr className="bg-gray-50">
+                                      <th className="px-4 py-2 text-left">Comparison</th>
+                                      <th className="px-4 py-2 text-right">Antigen RMSD</th>
+                                      <th className="px-4 py-2 text-right">Antibody RMSD</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {Object.entries(comparisonResults.rmsd_matrix).map(([key, value]: [string, any]) => (
+                                      <tr key={key} className="border-t">
+                                        <td className="px-4 py-2">{key.replace('_vs_', ' vs ')}</td>
+                                        <td className="px-4 py-2 text-right font-mono">
+                                          {value.antigen_rmsd?.toFixed(3) || 'N/A'} A
+                                        </td>
+                                        <td className="px-4 py-2 text-right font-mono">
+                                          {value.antibody_rmsd?.toFixed(3) || 'N/A'} A
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="text-gray-500 text-center py-8">
+                          Select multiple structures and click Compare to see comparison results
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+                </TabsContent>
+              </Tabs>
+            )}
+          </div>
+        </div>
+      </main>
+
+      {loading && (
+        <div className="fixed inset-0 bg-black bg-opacity-30 flex items-center justify-center z-50">
+          <div className="bg-white p-6 rounded-lg shadow-lg">
+            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600 mx-auto"></div>
+            <p className="mt-4 text-gray-600">Processing...</p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App
