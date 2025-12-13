@@ -11,7 +11,8 @@ from .analysis import (
     parse_structure, get_chain_info, analyze_structure,
     get_residue_properties, get_interactions_enhanced,
     get_interaction_summary, calculate_rmsd, extract_chain_sequence,
-    identify_cdr_regions, get_cdr_sequences
+    identify_cdr_regions, get_cdr_sequences, align_sequences,
+    get_paratope_cdr_mapping, create_epitope_heatmap_data
 )
 
 app = FastAPI(title="Antibody-Antigen Analysis API")
@@ -404,4 +405,156 @@ async def get_epitope_mapping(request: CompareRequest):
             if all(structs.values())
         ),
         'total_epitope_positions': len(all_epitope_positions)
+    }
+
+
+class AlignmentRequest(BaseModel):
+    structure_ids: List[str]
+    antibody_chains: List[str]
+    antigen_chains: List[str]
+    chain_types: Optional[Dict[str, str]] = None
+    reference_structure_id: Optional[str] = None
+
+
+@app.post("/epitope-paratope-alignment")
+async def get_epitope_paratope_alignment(request: AlignmentRequest):
+    """Get comprehensive epitope/paratope alignment with sequence alignment and heatmaps"""
+    if len(request.structure_ids) < 1:
+        raise HTTPException(status_code=400, detail="Need at least 1 structure")
+    
+    for sid in request.structure_ids:
+        if sid not in structures_store:
+            raise HTTPException(status_code=404, detail=f"Structure {sid} not found")
+    
+    reference_id = request.reference_structure_id or request.structure_ids[0]
+    if reference_id not in request.structure_ids:
+        raise HTTPException(status_code=400, detail="Reference structure must be in structure_ids")
+    
+    alignment_results = []
+    all_epitope_data = []
+    all_paratope_data = []
+    
+    reference_info = structures_store[reference_id]
+    reference_structure = parse_structure(reference_info['path'], reference_id)
+    
+    reference_antigen_sequences = {}
+    for chain_id in request.antigen_chains:
+        seq_dict = extract_chain_sequence(reference_structure, chain_id)
+        sequence = ''.join([seq_dict[pos][1] for pos in sorted(seq_dict.keys())])
+        positions = sorted(seq_dict.keys())
+        reference_antigen_sequences[chain_id] = {
+            'sequence': sequence,
+            'positions': positions
+        }
+    
+    for sid in request.structure_ids:
+        info = structures_store[sid]
+        
+        try:
+            structure = parse_structure(info['path'], sid)
+            
+            interactions = get_interactions_enhanced(
+                structure, request.antibody_chains, request.antigen_chains, cutoff=5.0
+            )
+            interaction_summary = get_interaction_summary(interactions)
+            
+            epitope_residues = []
+            if not interaction_summary.empty:
+                for _, row in interaction_summary.iterrows():
+                    key = f"{row['ag_chain']}:{row['ag_position']}"
+                    existing = next((r for r in epitope_residues if f"{r['chain']}:{r['position']}" == key), None)
+                    if existing is None:
+                        epitope_residues.append({
+                            'chain': row['ag_chain'],
+                            'position': int(row['ag_position']),
+                            'residue': row['ag_residue'],
+                            'interactions': [row['primary_interaction']]
+                        })
+                    else:
+                        existing['interactions'].append(row['primary_interaction'])
+            
+            paratope_data = get_paratope_cdr_mapping(
+                structure, request.antibody_chains, request.antigen_chains, request.chain_types
+            )
+            
+            antigen_sequences = {}
+            for chain_id in request.antigen_chains:
+                seq_dict = extract_chain_sequence(structure, chain_id)
+                sequence = ''.join([seq_dict[pos][1] for pos in sorted(seq_dict.keys())])
+                positions = sorted(seq_dict.keys())
+                antigen_sequences[chain_id] = {
+                    'sequence': sequence,
+                    'positions': positions
+                }
+            
+            sequence_alignments = {}
+            if sid != reference_id:
+                for chain_id in request.antigen_chains:
+                    if chain_id in reference_antigen_sequences and chain_id in antigen_sequences:
+                        ref_seq = reference_antigen_sequences[chain_id]['sequence']
+                        curr_seq = antigen_sequences[chain_id]['sequence']
+                        alignment = align_sequences(ref_seq, curr_seq)
+                        sequence_alignments[chain_id] = alignment
+            
+            structure_result = {
+                'structure_id': sid,
+                'filename': info['filename'],
+                'epitope_residues': epitope_residues,
+                'paratope_data': paratope_data,
+                'antigen_sequences': antigen_sequences,
+                'sequence_alignments': sequence_alignments,
+                'is_reference': sid == reference_id
+            }
+            
+            alignment_results.append(structure_result)
+            all_epitope_data.append({
+                'structure_id': sid,
+                'epitope_residues': epitope_residues
+            })
+            all_paratope_data.append({
+                'structure_id': sid,
+                'paratope_data': paratope_data
+            })
+            
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Analysis for {sid} failed: {str(e)}")
+    
+    epitope_heatmaps = {}
+    for chain_id in request.antigen_chains:
+        if chain_id in reference_antigen_sequences:
+            ref_seq = reference_antigen_sequences[chain_id]['sequence']
+            ref_positions = reference_antigen_sequences[chain_id]['positions']
+            heatmap_data = create_epitope_heatmap_data(all_epitope_data, ref_seq, ref_positions)
+            epitope_heatmaps[chain_id] = heatmap_data
+    
+    paratope_summary = {}
+    for chain_id in request.antibody_chains:
+        chain_summary = {
+            'structures': {},
+            'cdr_usage': {'CDR1': 0, 'CDR2': 0, 'CDR3': 0, 'Framework': 0}
+        }
+        for data in all_paratope_data:
+            sid = data['structure_id']
+            if chain_id in data['paratope_data']:
+                pdata = data['paratope_data'][chain_id]
+                chain_summary['structures'][sid] = {
+                    'total_residues': pdata['total_paratope_residues'],
+                    'cdr_contact_summary': pdata['cdr_contact_summary']
+                }
+                for region, count in pdata['cdr_contact_summary'].items():
+                    chain_summary['cdr_usage'][region] += count
+        paratope_summary[chain_id] = chain_summary
+    
+    return {
+        'reference_structure_id': reference_id,
+        'structures': alignment_results,
+        'epitope_heatmaps': epitope_heatmaps,
+        'paratope_summary': paratope_summary,
+        'summary': {
+            'total_structures': len(request.structure_ids),
+            'shared_epitope_positions': {
+                chain_id: len(heatmap['shared_positions'])
+                for chain_id, heatmap in epitope_heatmaps.items()
+            }
+        }
     }

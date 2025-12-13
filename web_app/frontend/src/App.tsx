@@ -85,6 +85,47 @@ interface ContextMenuState {
   resn?: string;
 }
 
+interface EpitopeHeatmapRow {
+  position: number;
+  residue: string;
+  antibodies: Record<string, { is_epitope: boolean; interaction_types: string[] }>;
+}
+
+interface ParatopeResidue {
+  position: number;
+  residue: string;
+  residue_1letter: string;
+  region: string;
+  interaction_type: string;
+  contact_count: number;
+  min_distance: number;
+}
+
+interface ParatopeChainData {
+  chain_type: string;
+  paratope_residues: ParatopeResidue[];
+  cdr_contact_summary: Record<string, number>;
+  total_paratope_residues: number;
+}
+
+interface AlignmentStructureResult {
+  structure_id: string;
+  filename: string;
+  epitope_residues: { chain: string; position: number; residue: string; interactions: string[] }[];
+  paratope_data: Record<string, ParatopeChainData>;
+  antigen_sequences: Record<string, { sequence: string; positions: number[] }>;
+  sequence_alignments: Record<string, { aligned_seq1: string; aligned_seq2: string; score: number; identity: number }>;
+  is_reference: boolean;
+}
+
+interface AlignmentResults {
+  reference_structure_id: string;
+  structures: AlignmentStructureResult[];
+  epitope_heatmaps: Record<string, { heatmap: EpitopeHeatmapRow[]; shared_positions: number[]; total_positions: number }>;
+  paratope_summary: Record<string, { structures: Record<string, any>; cdr_usage: Record<string, number> }>;
+  summary: { total_structures: number; shared_epitope_positions: Record<string, number> };
+}
+
 function App() {
   const [structures, setStructures] = useState<Structure[]>([]);
   const [selectedStructure, setSelectedStructure] = useState<string | null>(null);
@@ -103,8 +144,9 @@ function App() {
   const [chainDisplayStyles, setChainDisplayStyles] = useState<Record<string, DisplayStyle>>({});
   const [selectedResidue, setSelectedResidue] = useState<SelectedResidue | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>({ visible: false, x: 0, y: 0 });
-  const [showSurface, setShowSurface] = useState<Set<string>>(new Set());
-  const viewerRef = useRef<HTMLDivElement>(null);
+    const [showSurface, setShowSurface] = useState<Set<string>>(new Set());
+    const [alignmentResults, setAlignmentResults] = useState<AlignmentResults | null>(null);
+    const viewerRef = useRef<HTMLDivElement>(null);
   const viewerInstanceRef = useRef<any>(null);
   const surfaceIdsRef = useRef<Record<string, number>>({});
 
@@ -245,13 +287,48 @@ function App() {
       setError(`Comparison failed: ${err.response?.data?.detail || err.message}`);
     }
 
-    setLoading(false);
-  };
+      setLoading(false);
+    };
 
-  useEffect(() => {
-    if (!viewerRef.current || !pdbContent) return;
+        const handleEpitopeAlignment = async () => {
+          const selectedIds = structures.filter(s => {
+            const checkbox = document.querySelector(`#compare-${s.structure_id}`);
+            return checkbox?.getAttribute('data-state') === 'checked';
+          }).map(s => s.structure_id);
 
-    const init3Dmol = async () => {
+      if (selectedIds.length < 1) {
+        setError('Please select at least 1 structure for epitope/paratope alignment');
+        return;
+      }
+
+      if (antibodyChains.length === 0 || antigenChains.length === 0) {
+        setError('Please specify antibody and antigen chains');
+        return;
+      }
+
+      setLoading(true);
+      setError(null);
+
+      try {
+        const response = await axios.post(`${API_URL}/epitope-paratope-alignment`, {
+          structure_ids: selectedIds,
+          antibody_chains: antibodyChains,
+          antigen_chains: antigenChains,
+          chain_types: chainTypes,
+        });
+
+        setAlignmentResults(response.data);
+      } catch (err: any) {
+        setError(`Epitope/Paratope alignment failed: ${err.response?.data?.detail || err.message}`);
+      }
+
+      setLoading(false);
+    };
+
+    useEffect(() => {
+      if (!viewerRef.current || !pdbContent) return;
+
+      const init3Dmol = async () => {
       const $3Dmol = (window as any).$3Dmol;
       if (!$3Dmol) {
         const script = document.createElement('script');
@@ -752,16 +829,20 @@ function App() {
                         </div>
                       </div>
                     ))}
-                  <div className="flex gap-2 mt-4">
-                    <Button onClick={handleAnalyze} disabled={loading} className="flex-1">
-                      <Eye className="h-4 w-4 mr-2" />
-                      Analyze
-                    </Button>
-                    <Button onClick={handleCompare} disabled={loading} variant="outline" className="flex-1">
-                      <BarChart3 className="h-4 w-4 mr-2" />
-                      Compare
-                    </Button>
-                  </div>
+                                    <div className="flex gap-2 mt-4">
+                                      <Button onClick={handleAnalyze} disabled={loading} className="flex-1">
+                                        <Eye className="h-4 w-4 mr-2" />
+                                        Analyze
+                                      </Button>
+                                      <Button onClick={handleCompare} disabled={loading} variant="outline" className="flex-1">
+                                        <BarChart3 className="h-4 w-4 mr-2" />
+                                        Compare
+                                      </Button>
+                                    </div>
+                                    <Button onClick={handleEpitopeAlignment} disabled={loading} variant="outline" className="w-full mt-2">
+                                      <Layers className="h-4 w-4 mr-2" />
+                                      Epitope/Paratope Alignment
+                                    </Button>
                 </CardContent>
               </Card>
             )}
@@ -821,14 +902,15 @@ function App() {
               </CardContent>
             </Card>
 
-            {analysisResults.length > 0 && (
-              <Tabs defaultValue="summary" className="w-full">
-                <TabsList className="grid w-full grid-cols-4">
-                  <TabsTrigger value="summary">Summary</TabsTrigger>
-                  <TabsTrigger value="interactions">Interactions</TabsTrigger>
-                  <TabsTrigger value="cdr">CDR Sequences</TabsTrigger>
-                  <TabsTrigger value="comparison">Comparison</TabsTrigger>
-                </TabsList>
+                        {(analysisResults.length > 0 || alignmentResults) && (
+                          <Tabs defaultValue="summary" className="w-full">
+                            <TabsList className="grid w-full grid-cols-5">
+                              <TabsTrigger value="summary">Summary</TabsTrigger>
+                              <TabsTrigger value="interactions">Interactions</TabsTrigger>
+                              <TabsTrigger value="cdr">CDR Sequences</TabsTrigger>
+                              <TabsTrigger value="comparison">Comparison</TabsTrigger>
+                              <TabsTrigger value="epitope">Epitope/Paratope</TabsTrigger>
+                            </TabsList>
 
                 <TabsContent value="summary">
                   <Card>
@@ -977,16 +1059,163 @@ function App() {
                             </div>
                           )}
                         </div>
-                      ) : (
-                        <p className="text-gray-500 text-center py-8">
-                          Select multiple structures and click Compare to see comparison results
-                        </p>
-                      )}
-                    </CardContent>
-                  </Card>
-                </TabsContent>
-              </Tabs>
-            )}
+                                  ) : (
+                                    <p className="text-gray-500 text-center py-8">
+                                      Select multiple structures and click Compare to see comparison results
+                                    </p>
+                                  )}
+                                </CardContent>
+                              </Card>
+                            </TabsContent>
+
+                            <TabsContent value="epitope">
+                              <Card>
+                                <CardContent className="pt-6">
+                                  {alignmentResults ? (
+                                    <div className="space-y-6">
+                                      <div>
+                                        <h3 className="font-semibold mb-3">Alignment Summary</h3>
+                                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+                                          <div className="p-3 bg-blue-50 rounded">
+                                            <div className="text-gray-600">Structures Analyzed</div>
+                                            <div className="font-mono text-lg">{alignmentResults.summary.total_structures}</div>
+                                          </div>
+                                          {Object.entries(alignmentResults.summary.shared_epitope_positions).map(([chain, count]) => (
+                                            <div key={chain} className="p-3 bg-green-50 rounded">
+                                              <div className="text-gray-600">Shared Epitope (Chain {chain})</div>
+                                              <div className="font-mono text-lg">{count} residues</div>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
+
+                                      <div>
+                                        <h3 className="font-semibold mb-3">Epitope Heatmap</h3>
+                                        {Object.entries(alignmentResults.epitope_heatmaps).map(([chainId, heatmapData]) => (
+                                          <div key={chainId} className="mb-6">
+                                            <h4 className="text-sm font-medium text-gray-700 mb-2">Antigen Chain {chainId}</h4>
+                                            <div className="overflow-x-auto">
+                                              <div className="flex flex-wrap gap-1">
+                                                {heatmapData.heatmap.map((row) => {
+                                                  const isShared = heatmapData.shared_positions.includes(row.position);
+                                                  const epitopeCount = Object.values(row.antibodies).filter(ab => ab.is_epitope).length;
+                                                  const totalStructures = alignmentResults.summary.total_structures;
+                                      
+                                                  let bgColor = 'bg-gray-100';
+                                                  if (epitopeCount > 0) {
+                                                    if (isShared) {
+                                                      bgColor = 'bg-red-500 text-white';
+                                                    } else if (epitopeCount === totalStructures - 1) {
+                                                      bgColor = 'bg-orange-400 text-white';
+                                                    } else if (epitopeCount >= totalStructures / 2) {
+                                                      bgColor = 'bg-yellow-400';
+                                                    } else {
+                                                      bgColor = 'bg-yellow-200';
+                                                    }
+                                                  }
+                                      
+                                                  return (
+                                                    <div
+                                                      key={row.position}
+                                                      className={`w-6 h-6 flex items-center justify-center text-xs font-mono rounded ${bgColor}`}
+                                                      title={`${row.residue}${row.position}: ${epitopeCount}/${totalStructures} structures`}
+                                                    >
+                                                      {row.residue}
+                                                    </div>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+                                            <div className="flex gap-4 mt-2 text-xs text-gray-600">
+                                              <span className="flex items-center gap-1">
+                                                <div className="w-3 h-3 bg-red-500 rounded"></div> Shared epitope
+                                              </span>
+                                              <span className="flex items-center gap-1">
+                                                <div className="w-3 h-3 bg-orange-400 rounded"></div> Most structures
+                                              </span>
+                                              <span className="flex items-center gap-1">
+                                                <div className="w-3 h-3 bg-yellow-400 rounded"></div> Some structures
+                                              </span>
+                                              <span className="flex items-center gap-1">
+                                                <div className="w-3 h-3 bg-gray-100 rounded border"></div> Not epitope
+                                              </span>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+
+                                      <div>
+                                        <h3 className="font-semibold mb-3">Paratope Analysis (CDR Usage)</h3>
+                                        {Object.entries(alignmentResults.paratope_summary).map(([chainId, summary]) => (
+                                          <div key={chainId} className="mb-4">
+                                            <h4 className="text-sm font-medium text-gray-700 mb-2">Antibody Chain {chainId}</h4>
+                                            <div className="grid grid-cols-4 gap-2 text-sm">
+                                              {Object.entries(summary.cdr_usage).map(([region, count]) => (
+                                                <div key={region} className={`p-2 rounded ${
+                                                  region === 'CDR1' ? 'bg-coral-100' :
+                                                  region === 'CDR2' ? 'bg-teal-100' :
+                                                  region === 'CDR3' ? 'bg-yellow-100' : 'bg-gray-100'
+                                                }`}>
+                                                  <span className="text-gray-600">{region}:</span>
+                                                  <span className="font-mono ml-2">{count} contacts</span>
+                                                </div>
+                                              ))}
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+
+                                      <div>
+                                        <h3 className="font-semibold mb-3">Structure Details</h3>
+                                        {alignmentResults.structures.map((structure) => (
+                                          <div key={structure.structure_id} className="mb-4 p-3 bg-gray-50 rounded">
+                                            <div className="flex items-center gap-2 mb-2">
+                                              <h4 className="font-medium">{structure.filename}</h4>
+                                              {structure.is_reference && (
+                                                <span className="text-xs bg-blue-100 text-blue-700 px-2 py-0.5 rounded">Reference</span>
+                                              )}
+                                            </div>
+                                            <div className="grid grid-cols-2 gap-4 text-sm">
+                                              <div>
+                                                <span className="text-gray-600">Epitope residues:</span>
+                                                <span className="font-mono ml-2">{structure.epitope_residues.length}</span>
+                                              </div>
+                                              <div>
+                                                <span className="text-gray-600">Paratope chains:</span>
+                                                <span className="font-mono ml-2">{Object.keys(structure.paratope_data).length}</span>
+                                              </div>
+                                            </div>
+                                            {Object.entries(structure.paratope_data).map(([chain, pdata]) => (
+                                              <div key={chain} className="mt-2 text-sm">
+                                                <span className="text-gray-600">Chain {chain} ({pdata.chain_type}):</span>
+                                                <span className="font-mono ml-2">
+                                                  {pdata.total_paratope_residues} paratope residues
+                                                  (CDR1: {pdata.cdr_contact_summary.CDR1}, 
+                                                   CDR2: {pdata.cdr_contact_summary.CDR2}, 
+                                                   CDR3: {pdata.cdr_contact_summary.CDR3})
+                                                </span>
+                                              </div>
+                                            ))}
+                                            {!structure.is_reference && Object.entries(structure.sequence_alignments).map(([chain, alignment]) => (
+                                              <div key={chain} className="mt-2 text-sm">
+                                                <span className="text-gray-600">Antigen {chain} alignment:</span>
+                                                <span className="font-mono ml-2">{alignment.identity}% identity (score: {alignment.score.toFixed(1)})</span>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <p className="text-gray-500 text-center py-8">
+                                      Select structures and click "Epitope/Paratope Alignment" to analyze epitope mapping
+                                    </p>
+                                  )}
+                                </CardContent>
+                              </Card>
+                            </TabsContent>
+                          </Tabs>
+                        )}
           </div>
         </div>
       </main>

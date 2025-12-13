@@ -8,6 +8,7 @@ warnings.filterwarnings('ignore')
 
 from Bio.PDB import PDBParser, PDBIO, Select, Superimposer, MMCIFParser
 from Bio.PDB.NeighborSearch import NeighborSearch
+from Bio.Align import PairwiseAligner
 import freesasa
 import pandas as pd
 import numpy as np
@@ -704,3 +705,143 @@ def get_residue_properties(structure, chain_ids: List[str],
         break
     
     return residues
+
+
+def align_sequences(seq1: str, seq2: str) -> Dict[str, Any]:
+    """Perform pairwise sequence alignment between two sequences"""
+    aligner = PairwiseAligner()
+    aligner.mode = 'global'
+    aligner.match_score = 2
+    aligner.mismatch_score = -1
+    aligner.open_gap_score = -10
+    aligner.extend_gap_score = -0.5
+    
+    alignments = aligner.align(seq1, seq2)
+    
+    if len(alignments) == 0:
+        return {
+            'aligned_seq1': seq1,
+            'aligned_seq2': seq2,
+            'score': 0,
+            'identity': 0,
+            'alignment_map': []
+        }
+    
+    best_alignment = alignments[0]
+    aligned_seq1 = str(best_alignment).split('\n')[0]
+    aligned_seq2 = str(best_alignment).split('\n')[2] if len(str(best_alignment).split('\n')) > 2 else seq2
+    
+    identity = sum(1 for a, b in zip(aligned_seq1, aligned_seq2) if a == b and a != '-') / max(len(seq1), len(seq2))
+    
+    alignment_map = []
+    pos1, pos2 = 0, 0
+    for i, (a, b) in enumerate(zip(aligned_seq1, aligned_seq2)):
+        entry = {
+            'alignment_pos': i,
+            'seq1_pos': pos1 if a != '-' else None,
+            'seq2_pos': pos2 if b != '-' else None,
+            'seq1_res': a,
+            'seq2_res': b,
+            'match': a == b and a != '-'
+        }
+        alignment_map.append(entry)
+        if a != '-':
+            pos1 += 1
+        if b != '-':
+            pos2 += 1
+    
+    return {
+        'aligned_seq1': aligned_seq1,
+        'aligned_seq2': aligned_seq2,
+        'score': best_alignment.score,
+        'identity': round(identity * 100, 1),
+        'alignment_map': alignment_map
+    }
+
+
+def get_paratope_cdr_mapping(structure, antibody_chains: List[str], 
+                              antigen_chains: List[str],
+                              chain_types: Dict[str, str] = None) -> Dict[str, Any]:
+    """Get paratope residues with CDR region mapping based on Kabat numbering"""
+    interactions = get_interactions_enhanced(structure, antibody_chains, antigen_chains, cutoff=5.0)
+    interaction_summary = get_interaction_summary(interactions)
+    
+    paratope_data = {}
+    
+    for chain_id in antibody_chains:
+        chain_type = chain_types.get(chain_id, 'Heavy') if chain_types else 'Heavy'
+        sequence_dict = extract_chain_sequence(structure, chain_id)
+        cdr_map = identify_cdr_regions(sequence_dict, chain_type)
+        
+        paratope_residues = []
+        if not interaction_summary.empty:
+            ab_residues = interaction_summary[interaction_summary['ab_chain'] == chain_id]
+            for _, row in ab_residues.iterrows():
+                pos = int(row['ab_position'])
+                region = cdr_map.get(pos, 'Framework')
+                paratope_residues.append({
+                    'position': pos,
+                    'residue': row['ab_residue'],
+                    'residue_1letter': AA_3TO1.get(row['ab_residue'], 'X'),
+                    'region': region,
+                    'interaction_type': row['primary_interaction'],
+                    'contact_count': int(row['num_atomic_contacts']),
+                    'min_distance': float(row['min_distance'])
+                })
+        
+        cdr_contact_summary = {'CDR1': 0, 'CDR2': 0, 'CDR3': 0, 'Framework': 0}
+        for res in paratope_residues:
+            cdr_contact_summary[res['region']] += 1
+        
+        paratope_data[chain_id] = {
+            'chain_type': chain_type,
+            'paratope_residues': paratope_residues,
+            'cdr_contact_summary': cdr_contact_summary,
+            'total_paratope_residues': len(paratope_residues)
+        }
+    
+    return paratope_data
+
+
+def create_epitope_heatmap_data(epitope_data_list: List[Dict], 
+                                 antigen_sequence: str,
+                                 antigen_positions: List[int]) -> Dict[str, Any]:
+    """Create heatmap data for epitope visualization across multiple antibodies"""
+    heatmap_data = []
+    
+    for pos_idx, pos in enumerate(antigen_positions):
+        row = {
+            'position': pos,
+            'residue': antigen_sequence[pos_idx] if pos_idx < len(antigen_sequence) else 'X',
+            'antibodies': {}
+        }
+        
+        for data in epitope_data_list:
+            structure_id = data['structure_id']
+            epitope_positions = {r['position'] for r in data.get('epitope_residues', [])}
+            
+            is_epitope = pos in epitope_positions
+            interaction_types = []
+            if is_epitope:
+                for r in data.get('epitope_residues', []):
+                    if r['position'] == pos:
+                        interaction_types = r.get('interactions', [])
+                        break
+            
+            row['antibodies'][structure_id] = {
+                'is_epitope': is_epitope,
+                'interaction_types': interaction_types
+            }
+        
+        heatmap_data.append(row)
+    
+    shared_epitope_positions = []
+    for row in heatmap_data:
+        if all(ab_data['is_epitope'] for ab_data in row['antibodies'].values()):
+            shared_epitope_positions.append(row['position'])
+    
+    return {
+        'heatmap': heatmap_data,
+        'shared_positions': shared_epitope_positions,
+        'total_positions': len(antigen_positions)
+    }
