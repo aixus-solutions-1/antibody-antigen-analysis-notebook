@@ -417,6 +417,7 @@ function App() {
       if ((colorMode === 'interface' || colorMode === 'contacts') && residueProperties.length > 0) {
         residueProperties.forEach(res => {
           if (!visibleChains.has(res.chain)) return;
+          const resDisplayStyle = chainDisplayStyles[res.chain] || 'cartoon';
 
           if (colorMode === 'interface' && res.is_interface) {
             let color = 'yellow';
@@ -427,20 +428,36 @@ function App() {
             } else if (res.interaction_types.some(t => t.includes('Hydrophobic'))) {
               color = 'orange';
             }
-            viewer.setStyle(
-              { chain: res.chain, resi: res.position },
-              { cartoon: { color }, stick: { color } }
-            );
+            const style = getStyleForDisplayMode(resDisplayStyle, { color });
+            if (resDisplayStyle === 'cartoon' || resDisplayStyle === 'cartoon+stick') {
+              viewer.setStyle(
+                { chain: res.chain, resi: res.position },
+                { ...style, stick: { color } }
+              );
+            } else {
+              viewer.setStyle(
+                { chain: res.chain, resi: res.position },
+                style
+              );
+            }
           }
 
           if (colorMode === 'contacts' && res.contact_count > 0) {
             const intensity = Math.min(res.contact_count / 20, 1);
             const r = Math.round(255 * intensity);
             const color = `rgb(${r}, ${255 - r}, 0)`;
-            viewer.setStyle(
-              { chain: res.chain, resi: res.position },
-              { cartoon: { color }, stick: { color } }
-            );
+            const style = getStyleForDisplayMode(resDisplayStyle, { color });
+            if (resDisplayStyle === 'cartoon' || resDisplayStyle === 'cartoon+stick') {
+              viewer.setStyle(
+                { chain: res.chain, resi: res.position },
+                { ...style, stick: { color } }
+              );
+            } else {
+              viewer.setStyle(
+                { chain: res.chain, resi: res.position },
+                style
+              );
+            }
           }
         });
       }
